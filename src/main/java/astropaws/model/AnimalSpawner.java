@@ -4,7 +4,7 @@ import java.util.Random;
 
 public class AnimalSpawner {
 
-    private static final int ACTIVE_DURATION_MS = 15000;
+    private static final int ACTIVE_DURATION_MS = 30000;
 
     private Cat currentCat;
     private AudioBeacon beacon;
