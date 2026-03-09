@@ -8,37 +8,53 @@ import astropaws.model.Ship;
 import astropaws.model.Vector2D;
 import astropaws.view.GamePanel;
 import astropaws.view.audio.AudioEngine;
+import astropaws.view.audio.TTS;
 import astropaws.view.audio.WavLoader;
 
 public class GameController {
+
+    // Fixed world landmarks
+    private static final float WATERFALL_X = 180f;
+    private static final float WATERFALL_Y = 220f;
+
+    private static final float FIRE_X = 820f;
+    private static final float FIRE_Y = 760f;
+
+    // World layer gains
+    private static final float AMBIENCE_GAIN = 0.18f;
+    private static final float WATERFALL_GAIN = 0.28f;
+    private static final float FIRE_GAIN = 0.22f;
 
     // Capture tuning
     private static final double CAPTURE_DISTANCE_PX = 200.0;
     private static final long CAPTURE_COOLDOWN_MS = 400;
     private static final long KACHING_DELAY_MS = 200;
 
+
+    private long nextSpacecraftTime = 0;
+    private boolean spacecraftActive = false;
+    private float spacecraftX;
+    private float spacecraftY;
+    private float spacecraftVX;
+
     // Sticky precision rotation
     private static final double STICKY_ROTATION_MULTIPLIER = 0.25;
 
-    // Distance-adaptive alignment thresholds:
-    // Far away = strict, close = forgiving
+    // Distance-adaptive alignment thresholds
     private static final double ALIGN_DOT_FAR = 0.995;
     private static final double ALIGN_DOT_NEAR = 0.970;
     private static final double ALIGN_NEAR_DIST = 120.0;
     private static final double ALIGN_FAR_DIST = 600.0;
 
-    // Range feedback tuning
-    private static final float RANGE_BOOST_PITCH = 1.12f;
-    private static final float RANGE_BOOST_GAIN = 1.35f;
+    // Range pulse
+    private static final float RANGE_BOOST_PITCH = 1.10f;
+    private static final float RANGE_BOOST_GAIN = 1.30f;
     private static final long RANGE_PULSE_PERIOD_MS = 650;
     private static final float RANGE_PULSE_DEPTH = 0.35f;
 
-    // Background ambience
-    private static final float AMBIENCE_GAIN = 0.30f;
-
-    // Beacon ducking when beep plays (helps beep cut through)
-    private static final long BEACON_DUCK_DURATION_MS = 220;
-    private long beaconDuckUntilMs = 0;
+    // Beacon tuning
+    private static final float BEACON_SIDE_PITCH_OFFSET = 0.07f;
+    private static final double BEACON_BEHIND_DOT = -0.25;
 
     private final GamePanel gamePanel;
     private final Ship ship;
@@ -48,88 +64,87 @@ public class GameController {
     private double lastAngle = 0.0;
     private double rotationAccumulator = 0.0;
 
+    // Doppler velocity tracking
     private Vector2D lastShipPos = null;
     private long lastVelTimeMs = 0;
 
     private final AudioEngine audioEngine;
     private final AnimalSpawner spawner;
 
+    // Capture input handling
     private boolean prevShootPressed = false;
     private long lastCaptureAttemptMs = 0;
     private long pendingKachingAtMs = -1;
 
+    private boolean prevPingPressed = false;
+    private long lastPingMs = 0;
+    private static final long PING_COOLDOWN_MS = 700;
+
+    // Score
     private int score = 0;
 
     // Range state for one-time cue
     private boolean wasInRangeLastFrame = false;
 
-    // --- Stats tracking ---
-    private boolean prevHasTarget = false;
-    private long spawnStartMs = -1;
+    // Spawn lifecycle tracking
+    private Cat prevCat = null;
+    private long spawnStartMs = 0;
+    private boolean caughtThisSpawn = false;
 
     private int totalSpawns = 0;
     private int totalCaught = 0;
     private int totalMissed = 0;
+    private long totalCatchTimeMs = 0;
 
-    private long totalFindTimeMs = 0; // sum of (catchTime - spawnTime) for caught only
-
-    // Used to distinguish despawn-by-time vs despawn-by-capture
-    private boolean despawnedByCapture = false;
+    private boolean summaryPrinted = false;
 
     public GameController() {
         audioEngine = new AudioEngine();
         audioEngine.init();
 
-        // Core sounds
-        WavLoader.WavData meow = WavLoader.load("Audio/meow.wav");
-        audioEngine.loadSound("meow", meow.pcm, meow.sampleRate);
+        // Load sounds
+        load("meow", "Audio/meow.wav");
+        load("beacon", "Audio/beacon.wav");
+        load("whoosh", "Audio/whoosh.wav");
+        load("kaching", "Audio/kaching.wav");
+        load("beep", "Audio/beep.wav");
+        load("timeout", "Audio/timeout.wav");
+        load("spacecraft", "Audio/PassingSpacecraft.wav");
+        load("ambience", "Audio/ambience.wav");
+        load("waterfall", "Audio/waterfall.wav");
+        load("fire", "Audio/fire.wav");
 
-        WavLoader.WavData beacon = WavLoader.load("Audio/beacon.wav");
-        audioEngine.loadSound("beacon", beacon.pcm, beacon.sampleRate);
-
-        WavLoader.WavData whoosh = WavLoader.load("Audio/whoosh.wav");
-        audioEngine.loadSound("whoosh", whoosh.pcm, whoosh.sampleRate);
-
-        WavLoader.WavData kaching = WavLoader.load("Audio/kaching.wav");
-        audioEngine.loadSound("kaching", kaching.pcm, kaching.sampleRate);
-
-        // Range crossing beep
-        WavLoader.WavData beep = WavLoader.load("Audio/beep.wav");
-        audioEngine.loadSound("beep", beep.pcm, beep.sampleRate);
-
-        // Missed/despawn sound (battery dying)
-        // Put this file at: src/main/resources/Audio/battery_dying.wav
-        WavLoader.WavData battery = WavLoader.load("Audio/battery_dying.wav");
-        audioEngine.loadSound("battery", battery.pcm, battery.sampleRate);
-
-        // Background ambience
-        // Put this file at: src/main/resources/Audio/space_ambience.wav
-        WavLoader.WavData ambience = WavLoader.load("Audio/space_ambience.wav");
-        audioEngine.loadSound("ambience", ambience.pcm, ambience.sampleRate);
-
-        // Sources
-        audioEngine.createSource("cat", "meow", false, 0.08f);
-        audioEngine.setLooping("cat", false);
-
-        audioEngine.createSource("beacon", "beacon", true, 0.08f);
-        audioEngine.setLooping("beacon", true);
-
+        // Create sources
+        audioEngine.createSource("cat", "meow", false, 0.12f);
+        audioEngine.createSource("beacon", "beacon", true, 0.10f);
         audioEngine.createSource("whoosh", "whoosh", false, 1.0f);
-        audioEngine.setLooping("whoosh", false);
-
         audioEngine.createSource("kaching", "kaching", false, 1.0f);
-        audioEngine.setLooping("kaching", false);
-
-        audioEngine.createSource("beep", "beep", false, 0.9f);
-        audioEngine.setLooping("beep", false);
-        audioEngine.setSourcePitch("beep", 1.12f); // slightly higher so it stands out
-
-        audioEngine.createSource("battery", "battery", false, 1.0f);
-        audioEngine.setLooping("battery", false);
-
+        audioEngine.createSource("beep", "beep", false, 0.95f);
+        audioEngine.createSource("timeout", "timeout", false, 0.9f);
+        audioEngine.createSource("spacecraft", "spacecraft", false, 0.35f);
+        audioEngine.setLooping("spacecraft", false);
         audioEngine.createSource("ambience", "ambience", true, AMBIENCE_GAIN);
+        audioEngine.createSource("waterfall", "waterfall", true, WATERFALL_GAIN);
+        audioEngine.createSource("fire", "fire", true, FIRE_GAIN);
+
+        // Looping config
+        audioEngine.setLooping("cat", false);
+        audioEngine.setLooping("beacon", true);
+        audioEngine.setLooping("whoosh", false);
+        audioEngine.setLooping("kaching", false);
+        audioEngine.setLooping("beep", false);
+        audioEngine.setLooping("timeout", false);
         audioEngine.setLooping("ambience", true);
+        audioEngine.setLooping("waterfall", true);
+        audioEngine.setLooping("fire", true);
+
+        // Per-source OpenAL tuning
+        configureAudioSources();
+
+        // Start world audio
         audioEngine.play("ambience");
+        audioEngine.play("waterfall");
+        audioEngine.play("fire");
 
         gamePanel = new GamePanel();
 
@@ -143,8 +158,48 @@ public class GameController {
 
         gameLoop = new GameLoop();
 
-        // Print summary when you close the app (Alt+F4 / window close)
-        Runtime.getRuntime().addShutdownHook(new Thread(this::printSummaryStats));
+        Runtime.getRuntime().addShutdownHook(new Thread(this::printSummaryStatsOnce));
+    }
+
+    private void configureAudioSources() {
+        // Beacon: informative, sharper, easier to localize
+        audioEngine.setSourceDistanceParams("beacon", 1.2f, 3.2f, 18.0f);
+        audioEngine.setSourceCone("beacon", 70f, 180f, 0.25f);
+
+        // Passing spacecraft should travel across map and be audible at distance
+        audioEngine.setSourceDistanceParams("spacecraft", 3.0f, 1.2f, 40.0f);
+        audioEngine.setSourceCone("spacecraft", 360f, 360f, 1.0f);
+
+        // Cat ping: still spatial, but more forgiving
+        audioEngine.setSourceDistanceParams("cat", 1.5f, 1.8f, 22.0f);
+        audioEngine.setSourceCone("cat", 180f, 300f, 0.75f);
+
+        // Landmark sounds: broad environmental anchors
+        audioEngine.setSourceDistanceParams("waterfall", 2.5f, 1.3f, 30.0f);
+        audioEngine.setSourceDistanceParams("fire", 2.0f, 1.5f, 24.0f);
+
+        // Ambience should feel attached to the player
+        audioEngine.setSourceRelative("ambience", true);
+        audioEngine.setSourcePosition("ambience", 0f, 0f, 0f);
+        audioEngine.setSourceDistanceParams("ambience", 3.0f, 0.0f, 3.0f);
+
+        // UI / feedback sounds should be listener-relative
+        audioEngine.setSourceRelative("beep", true);
+        audioEngine.setSourcePosition("beep", 0f, 0f, 0f);
+
+        audioEngine.setSourceRelative("whoosh", true);
+        audioEngine.setSourcePosition("whoosh", 0f, 0f, 0f);
+
+        audioEngine.setSourceRelative("kaching", true);
+        audioEngine.setSourcePosition("kaching", 0f, 0f, 0f);
+
+        audioEngine.setSourceRelative("timeout", true);
+        audioEngine.setSourcePosition("timeout", 0f, 0f, 0f);
+    }
+
+    private void load(String id, String path) {
+        WavLoader.WavData data = WavLoader.load(path);
+        audioEngine.loadSound(id, data.pcm, data.sampleRate);
     }
 
     public void start() {
@@ -159,42 +214,138 @@ public class GameController {
         if (distancePx <= ALIGN_NEAR_DIST) return ALIGN_DOT_NEAR;
         if (distancePx >= ALIGN_FAR_DIST) return ALIGN_DOT_FAR;
 
-        double t = (distancePx - ALIGN_NEAR_DIST) / (ALIGN_FAR_DIST - ALIGN_NEAR_DIST); // 0..1
+        double t = (distancePx - ALIGN_NEAR_DIST) / (ALIGN_FAR_DIST - ALIGN_NEAR_DIST);
         return ALIGN_DOT_NEAR + (ALIGN_DOT_FAR - ALIGN_DOT_NEAR) * t;
     }
 
-    private void printSummaryStats() {
-        System.out.println("========== AstroPaws Stats ==========");
-        //System.out.println("Total spawns: " + totalSpawns);
-        //System.out.println("Caught: " + totalCaught);
-        //System.out.println("Missed (timed out): " + totalMissed);
+    private void printSummaryStatsOnce() {
+        if (summaryPrinted) return;
+        summaryPrinted = true;
 
-        double catchRate = (totalSpawns > 0) ? (100.0 * totalCaught / totalSpawns) : 0.0;
-        //System.out.printf("Catch rate: %.1f%%%n", catchRate);
+        int activeUnresolved = (prevCat != null && !caughtThisSpawn) ? 1 : 0;
+        int resolved = totalCaught + totalMissed;
+
+        System.out.println("========== AstroPaws Stats ==========");
+        System.out.println("Total spawns: " + totalSpawns);
+        System.out.println("Caught: " + totalCaught);
+        System.out.println("Missed (timed out): " + totalMissed);
+        System.out.println("Unresolved at shutdown: " + activeUnresolved);
+
+        if (resolved > 0) {
+            double catchRate = 100.0 * totalCaught / resolved;
+            System.out.printf("Catch rate (resolved only): %.1f%%%n", catchRate);
+        } else {
+            System.out.println("Catch rate (resolved only): N/A");
+        }
+
+        if (totalSpawns > 0) {
+            double overallCatchRate = 100.0 * totalCaught / totalSpawns;
+            System.out.printf("Catch rate (all spawns): %.1f%%%n", overallCatchRate);
+        } else {
+            System.out.println("Catch rate (all spawns): N/A");
+        }
 
         if (totalCaught > 0) {
-            double avgSec = (totalFindTimeMs / 1000.0) / totalCaught;
+            double avgSec = (totalCatchTimeMs / 1000.0) / totalCaught;
             System.out.printf("Avg time to catch: %.2f seconds%n", avgSec);
         } else {
-            System.out.println("Avg time to catch: N/A (no catches)");
+            System.out.println("Avg time to catch: N/A");
         }
+
         System.out.println("Score: " + score);
         System.out.println("=====================================");
     }
+    private void updateBeaconAudio(AudioBeacon beacon, Vector2D forward, long nowMs) {
+        double dx = beacon.getPosition().x - ship.getPosition().x;
+        double dy = beacon.getPosition().y - ship.getPosition().y;
+        double distance = Math.sqrt(dx * dx + dy * dy);
 
-    private void printLiveStatsLine(long nowMs, String eventLabel, long timeAliveMs) {
-        double catchRate = (totalSpawns > 0) ? (100.0 * totalCaught / totalSpawns) : 0.0;
-        double avgCatchSec = (totalCaught > 0) ? ((totalFindTimeMs / 1000.0) / totalCaught) : 0.0;
+        double toCatX = 0.0;
+        double toCatY = 0.0;
+        if (distance > 0.0) {
+            toCatX = dx / distance;
+            toCatY = dy / distance;
+        }
 
-        System.out.println(
-                "[" + nowMs + "] " + eventLabel +
-                        " | spawns=" + totalSpawns +
-                        " caught=" + totalCaught +
-                        " missed=" + totalMissed +
-                        String.format(" catchRate=%.1f%%", catchRate) +
-                        (totalCaught > 0 ? String.format(" avgCatch=%.2fs", avgCatchSec) : " avgCatch=N/A") +
-                        String.format(" lastAlive=%.2fs", timeAliveMs / 1000.0)
-        );
+        double dot = forward.x * toCatX + forward.y * toCatY;
+        double cross = forward.x * toCatY - forward.y * toCatX;
+
+        double alignThreshold = dynamicAlignThreshold(distance);
+        boolean alignedNow = dot > alignThreshold;
+        boolean inRangeNow = distance <= CAPTURE_DISTANCE_PX;
+        boolean behindPlayer = dot < BEACON_BEHIND_DOT;
+        boolean targetIsLeft = cross > 0.0;
+
+        // Update spatial positions
+        audioEngine.setSourcePosition("cat",
+                (float) beacon.getPosition().x, 0f, (float) beacon.getPosition().y);
+        audioEngine.setSourcePosition("beacon",
+                (float) beacon.getPosition().x, 0f, (float) beacon.getPosition().y);
+
+        audioEngine.setSourceVelocity("cat", 0f, 0f, 0f);
+        audioEngine.setSourceVelocity("beacon", 0f, 0f, 0f);
+
+        // Aim beacon cone toward player
+        float dirX = (float) (ship.getPosition().x - beacon.getPosition().x);
+        float dirZ = (float) (ship.getPosition().y - beacon.getPosition().y);
+        float dirLen = (float) Math.sqrt(dirX * dirX + dirZ * dirZ);
+        if (dirLen > 0.0001f) {
+            dirX /= dirLen;
+            dirZ /= dirLen;
+            audioEngine.setSourceDirection("beacon", dirX, 0f, dirZ);
+        }
+
+        // One-time range entry cue
+        if (inRangeNow && !wasInRangeLastFrame) {
+            audioEngine.playFromStart("beep");
+        }
+        wasInRangeLastFrame = inRangeNow;
+
+        // Alignment and distance blending
+        float alignment01 = (float) Math.max(0.0, Math.min(1.0, (dot + 0.2) / 1.2));
+        float distance01 = (float) Math.max(0.0, Math.min(1.0, 1.0 - (distance / 900.0)));
+
+        float pitch = 0.72f + 0.42f * alignment01 + 0.16f * distance01;
+        float gain = 0.05f + 0.08f * alignment01 + 0.07f * distance01;
+
+        // Subtle left/right cue
+        if (Math.abs(cross) > 0.08) {
+            pitch += targetIsLeft ? -BEACON_SIDE_PITCH_OFFSET : BEACON_SIDE_PITCH_OFFSET;
+        }
+
+        // Make behind-you state more obvious
+        if (behindPlayer) {
+            gain *= 0.72f;
+            pitch *= 0.92f;
+        }
+
+        // In-range pulse
+        if (inRangeNow) {
+            double phase = (nowMs % RANGE_PULSE_PERIOD_MS) / (double) RANGE_PULSE_PERIOD_MS;
+            double pulse01 = 0.5 - 0.5 * Math.cos(2.0 * Math.PI * phase);
+            float pulseFactor = (float) ((1.0 - RANGE_PULSE_DEPTH) + RANGE_PULSE_DEPTH * pulse01);
+
+            gain *= RANGE_BOOST_GAIN * pulseFactor;
+            pitch *= RANGE_BOOST_PITCH;
+        }
+
+        // Sweeten perfect-ish alignment
+        if (alignedNow) {
+            gain *= 1.15f;
+            pitch *= 1.03f;
+        }
+
+        audioEngine.setSourcePitch("beacon", pitch);
+        audioEngine.setSourceGain("beacon", gain);
+
+        // Debug visuals
+        gamePanel.setDebugData(beacon.getPosition().x, beacon.getPosition().y, dot);
+
+        // Optional reorientation cue
+        if (rotationAccumulator > Math.toRadians(10.0) && alignedNow) {
+            audioEngine.playFromStart("cat");
+            rotationAccumulator = 0.0;
+        }
     }
 
     private class GameLoop extends Thread {
@@ -217,18 +368,60 @@ public class GameController {
 
                 try {
                     Thread.sleep(1);
-                } catch (InterruptedException ignored) {}
+                } catch (InterruptedException ignored) {
+                }
             }
         }
 
         private void update() {
             long nowMs = System.currentTimeMillis();
 
-            // Play delayed kaching if scheduled
+            // Delayed kaching
             if (pendingKachingAtMs > 0 && nowMs >= pendingKachingAtMs) {
                 audioEngine.playFromStart("kaching");
                 pendingKachingAtMs = -1;
             }
+
+            // Fixed landmarks
+            audioEngine.setSourcePosition("waterfall", WATERFALL_X, 0f, WATERFALL_Y);
+            audioEngine.setSourceVelocity("waterfall", 0f, 0f, 0f);
+
+            audioEngine.setSourcePosition("fire", FIRE_X, 0f, FIRE_Y);
+            audioEngine.setSourceVelocity("fire", 0f, 0f, 0f);
+
+            // Relative ambience stays centered on player/listener space
+            audioEngine.setSourcePosition("ambience", 0f, 0f, 0f);
+            audioEngine.setSourceVelocity("ambience", 0f, 0f, 0f);
+
+            // Random spacecraft pass every 15–25 seconds
+            if (System.currentTimeMillis() > nextSpacecraftTime && !spacecraftActive) {
+
+                spacecraftActive = true;
+
+                spacecraftX = -200f;
+                spacecraftY = (float) (Math.random() * GamePanel.HEIGHT);
+
+                spacecraftVX = 180f; // pixels per second
+
+                audioEngine.setSourcePosition("spacecraft", spacecraftX, 0f, spacecraftY);
+                audioEngine.playFromStart("spacecraft");
+
+                nextSpacecraftTime = System.currentTimeMillis() + 15000 + (long)(Math.random() * 10000);
+            }
+
+            if (spacecraftActive) {
+
+                spacecraftX += spacecraftVX * (1.0 / 60.0);
+
+                audioEngine.setSourcePosition("spacecraft", spacecraftX, 0f, spacecraftY);
+                audioEngine.setSourceVelocity("spacecraft", spacecraftVX, 0f, 0f);
+
+                if (spacecraftX > GamePanel.WIDTH + 200) {
+                    spacecraftActive = false;
+                    audioEngine.stop("spacecraft");
+                }
+            }
+
 
             // Spawn/update target
             spawner.update();
@@ -238,33 +431,20 @@ public class GameController {
 
             boolean hasTarget = (cat != null && beacon != null);
 
-            // --- Detect spawn/despawn transitions for stats ---
-            if (hasTarget && !prevHasTarget) {
-                // Spawn event
+            // Spawn stats
+            if (prevCat == null && cat != null) {
                 totalSpawns++;
                 spawnStartMs = nowMs;
-                System.out.println("Spawned cat #" + totalSpawns);
-            } else if (!hasTarget && prevHasTarget) {
-                // Despawn event
-                long aliveMs = (spawnStartMs > 0) ? (nowMs - spawnStartMs) : 0;
-
-                if (despawnedByCapture) {
-                    // Capture path already counted when we triggered capture (we still log here)
-                    despawnedByCapture = false; // reset
-                    printLiveStatsLine(nowMs, "Cat removed (captured)", aliveMs);
-                } else {
-                    // Timed out / missed
-                    totalMissed++;
-                    audioEngine.playFromStart("battery");
-                    printLiveStatsLine(nowMs, "Cat despawned (missed)", aliveMs);
-                }
-
-                spawnStartMs = -1;
-                wasInRangeLastFrame = false;
+                caughtThisSpawn = false;
             }
-            prevHasTarget = hasTarget;
+            if (prevCat != null && cat == null) {
+                if (!caughtThisSpawn) {
+                    totalMissed++;
+                    audioEngine.playFromStart("timeout");
+                }
+            }
+            prevCat = cat;
 
-            // Ensure beacon is playing only when target exists
             if (!hasTarget) {
                 if (audioEngine.isPlaying("beacon")) {
                     audioEngine.stop("beacon");
@@ -272,52 +452,49 @@ public class GameController {
                 lastShipPos = null;
                 lastVelTimeMs = 0;
                 prevShootPressed = inputHandler.isShootPressed();
-
-                // Keep ambience centered even with no target
-                audioEngine.setSourcePosition(
-                        "ambience",
-                        (float) ship.getPosition().x, 0f, (float) ship.getPosition().y
-                );
-                audioEngine.setSourceVelocity("ambience", 0f, 0f, 0f);
-
-                // Movement still works even if no target
-                boolean leftPressed = inputHandler.isLeftPressed();
-                boolean rightPressed = inputHandler.isRightPressed();
-                if (leftPressed) ship.rotateLeft();
-                if (rightPressed) ship.rotateRight();
-                if (inputHandler.isThrustPressed()) ship.thrust();
-                ship.update(GamePanel.WIDTH, GamePanel.HEIGHT);
-
-                return;
+                wasInRangeLastFrame = false;
             } else {
+                boolean pingPressed = inputHandler.isPingPressed();
+                boolean pingJustPressed = pingPressed && !prevPingPressed;
+                prevPingPressed = pingPressed;
+
+                if (pingJustPressed && (nowMs - lastPingMs) >= PING_COOLDOWN_MS) {
+                    lastPingMs = nowMs;
+                    audioEngine.playFromStart("cat");
+                }
+
                 if (!audioEngine.isPlaying("beacon")) {
                     audioEngine.play("beacon");
                 }
             }
 
-            // Pre-dot to decide sticky rotation BEFORE changing angle
-            double dx0 = beacon.getPosition().x - ship.getPosition().x;
-            double dy0 = beacon.getPosition().y - ship.getPosition().y;
-            double dist0 = Math.sqrt(dx0 * dx0 + dy0 * dy0);
+            // Pre-rotation alignment check for sticky turn assist
+            boolean alignedForSticky = false;
 
-            double toCatX0 = dx0;
-            double toCatY0 = dy0;
-            if (dist0 > 0.0) {
-                toCatX0 /= dist0;
-                toCatY0 /= dist0;
+            if (hasTarget) {
+                double dx0 = beacon.getPosition().x - ship.getPosition().x;
+                double dy0 = beacon.getPosition().y - ship.getPosition().y;
+                double dist0 = Math.sqrt(dx0 * dx0 + dy0 * dy0);
+
+                double toCatX0 = dx0;
+                double toCatY0 = dy0;
+                if (dist0 > 0.0) {
+                    toCatX0 /= dist0;
+                    toCatY0 /= dist0;
+                }
+
+                Vector2D forward0 = ship.getForwardVector();
+                double dot0 = forward0.x * toCatX0 + forward0.y * toCatY0;
+
+                double alignThreshold0 = dynamicAlignThreshold(dist0);
+                alignedForSticky = dot0 > alignThreshold0;
             }
 
-            Vector2D forward0 = ship.getForwardVector();
-            double dot0 = forward0.x * toCatX0 + forward0.y * toCatY0;
-
-            double alignThreshold0 = dynamicAlignThreshold(dist0);
-            boolean alignedForSticky = dot0 > alignThreshold0;
-
-            // Input: rotation (sticky if aligned), thrust
+            // Inputs
             boolean leftPressed = inputHandler.isLeftPressed();
             boolean rightPressed = inputHandler.isRightPressed();
 
-            if (alignedForSticky) {
+            if (hasTarget && alignedForSticky) {
                 if (leftPressed) ship.rotateLeft(STICKY_ROTATION_MULTIPLIER);
                 if (rightPressed) ship.rotateRight(STICKY_ROTATION_MULTIPLIER);
             } else {
@@ -329,17 +506,16 @@ public class GameController {
                 ship.thrust();
             }
 
-            // Movement update AFTER inputs
             ship.update(GamePanel.WIDTH, GamePanel.HEIGHT);
 
-            // Track rotation amount (for alignment meow trigger)
+            // Rotation accumulator
             double currentAngle = ship.getAngle();
             double delta = Math.abs(currentAngle - lastAngle);
             if (delta > Math.PI) delta = (2.0 * Math.PI) - delta;
             rotationAccumulator += delta;
             lastAngle = currentAngle;
 
-            // Listener velocity (Doppler)
+            // Listener velocity for Doppler
             if (lastShipPos == null) {
                 lastShipPos = ship.getPosition().copy();
                 lastVelTimeMs = nowMs;
@@ -359,114 +535,17 @@ public class GameController {
                 lastVelTimeMs = nowMs;
             }
 
-            // Ambience centered on the player
-            audioEngine.setSourcePosition(
-                    "ambience",
-                    (float) ship.getPosition().x, 0f, (float) ship.getPosition().y
-            );
-            audioEngine.setSourceVelocity("ambience", 0f, 0f, 0f);
-
-            // Recompute forward/dot/distance AFTER rotation + movement
+            // Listener transform
             Vector2D forward = ship.getForwardVector();
+            audioEngine.setListenerPosition((float) ship.getPosition().x, 0f, (float) ship.getPosition().y);
+            audioEngine.setListenerOrientation((float) forward.x, 0f, (float) forward.y, 0f, 1f, 0f);
 
-            double dx = beacon.getPosition().x - ship.getPosition().x;
-            double dy = beacon.getPosition().y - ship.getPosition().y;
-            double distance = Math.sqrt(dx * dx + dy * dy);
+            if (!hasTarget) return;
 
-            double toCatX = dx;
-            double toCatY = dy;
-            if (distance > 0.0) {
-                toCatX /= distance;
-                toCatY /= distance;
-            }
+            // Beacon audio update
+            updateBeaconAudio(beacon, forward, nowMs);
 
-            double dot = forward.x * toCatX + forward.y * toCatY;
-
-            double alignThreshold = dynamicAlignThreshold(distance);
-            boolean alignedNow = dot > alignThreshold;
-
-            boolean inRangeNow = distance <= CAPTURE_DISTANCE_PX;
-
-            // One-time range entry beep + duck beacon briefly so beep cuts through
-            if (inRangeNow && !wasInRangeLastFrame) {
-                audioEngine.setSourcePosition(
-                        "beep",
-                        (float) ship.getPosition().x, 0f,
-                        (float) ship.getPosition().y
-                );
-                audioEngine.playFromStart("beep");
-                beaconDuckUntilMs = nowMs + BEACON_DUCK_DURATION_MS;
-            }
-            wasInRangeLastFrame = inRangeNow;
-
-            // Listener + orientation
-            audioEngine.setListenerPosition(
-                    (float) ship.getPosition().x, 0f, (float) ship.getPosition().y
-            );
-
-            audioEngine.setListenerOrientation(
-                    (float) forward.x, 0f, (float) forward.y,
-                    0f, 1f, 0f
-            );
-
-            // Source position
-            audioEngine.setSourcePosition(
-                    "cat",
-                    (float) beacon.getPosition().x, 0f, (float) beacon.getPosition().y
-            );
-
-            audioEngine.setSourcePosition(
-                    "beacon",
-                    (float) beacon.getPosition().x, 0f, (float) beacon.getPosition().y
-            );
-
-            // Static sources for now
-            audioEngine.setSourceVelocity("cat", 0f, 0f, 0f);
-            audioEngine.setSourceVelocity("beacon", 0f, 0f, 0f);
-
-            // Beacon guidance modulation by alignment
-            double clampedDot = Math.max(-1.0, Math.min(1.0, dot));
-            double t = (clampedDot + 1.0) / 2.0; // [-1..1] -> [0..1]
-
-            float basePitch = (float) (0.6 + 1.0 * t);   // 0.6 .. 1.6
-            float baseGain = (float) (0.04 + 0.10 * t);  // 0.04 .. 0.14
-
-            float pitch = basePitch;
-            float gain = baseGain;
-
-            // In-range cue: boost pitch/gain and pulse gain smoothly
-            if (inRangeNow) {
-                pitch = pitch * RANGE_BOOST_PITCH;
-
-                double phase = (nowMs % RANGE_PULSE_PERIOD_MS) / (double) RANGE_PULSE_PERIOD_MS; // 0..1
-                double pulse01 = 0.5 - 0.5 * Math.cos(2.0 * Math.PI * phase); // 0..1
-                float pulseFactor = (float) ((1.0 - RANGE_PULSE_DEPTH) + RANGE_PULSE_DEPTH * pulse01);
-
-                gain = gain * RANGE_BOOST_GAIN * pulseFactor;
-            }
-
-            // Duck beacon briefly after beep so beep is noticeable
-            if (nowMs < beaconDuckUntilMs) {
-                gain *= 0.4f;
-            }
-
-            audioEngine.setSourcePitch("beacon", pitch);
-            audioEngine.setSourceGain("beacon", gain);
-
-            // Debug visuals
-            gamePanel.setDebugData(
-                    beacon.getPosition().x,
-                    beacon.getPosition().y,
-                    dot
-            );
-
-            // Alignment meow trigger (rotate + aligned using dynamic threshold)
-            if (rotationAccumulator > Math.toRadians(10.0) && alignedNow) {
-                audioEngine.playFromStart("cat");
-                rotationAccumulator = 0.0;
-            }
-
-            // Capture on SPACE (edge-triggered + cooldown)
+            // Capture on SPACE
             boolean shootPressed = inputHandler.isShootPressed();
             boolean shootJustPressed = shootPressed && !prevShootPressed;
             prevShootPressed = shootPressed;
@@ -474,40 +553,45 @@ public class GameController {
             if (shootJustPressed && (nowMs - lastCaptureAttemptMs) >= CAPTURE_COOLDOWN_MS) {
                 lastCaptureAttemptMs = nowMs;
 
+                double dx = beacon.getPosition().x - ship.getPosition().x;
+                double dy = beacon.getPosition().y - ship.getPosition().y;
+                double distance = Math.sqrt(dx * dx + dy * dy);
+
+                double toCatX = 0.0;
+                double toCatY = 0.0;
+                if (distance > 0.0) {
+                    toCatX = dx / distance;
+                    toCatY = dy / distance;
+                }
+
+                double dot = forward.x * toCatX + forward.y * toCatY;
+                double alignThreshold = dynamicAlignThreshold(distance);
+
+                boolean alignedNow = dot > alignThreshold;
                 boolean closeEnough = distance <= CAPTURE_DISTANCE_PX;
 
-                // Always play whoosh so SPACE always has feedback
+                // Always feedback
                 audioEngine.playFromStart("whoosh");
 
-                if (alignedNow && closeEnough) {
+                if (alignedNow && closeEnough && !caughtThisSpawn) {
+                    caughtThisSpawn = true;
+
                     pendingKachingAtMs = nowMs + KACHING_DELAY_MS;
 
-                    score++;
                     totalCaught++;
+                    totalCatchTimeMs += (nowMs - spawnStartMs);
 
-                    long findTimeMs = (spawnStartMs > 0) ? (nowMs - spawnStartMs) : 0;
-                    totalFindTimeMs += findTimeMs;
+                    score++;
+                    System.out.println("Captured! Score=" + score);
+                    TTS.speak("score " + score);
 
-                    System.out.println("Captured! Score = " + score);
-                    astropaws.view.audio.TTS.speak("Score " + score);
-
-                    // Mark that the upcoming despawn is a capture, not a miss
-                    despawnedByCapture = true;
-
-                    // Remove target; spawner will create a new one on next update
                     spawner.despawnNow();
-
-                    // Print live stats line immediately on capture
-                    printLiveStatsLine(nowMs, "Captured", findTimeMs);
-
                 } else {
-                    System.out.println(
-                            "Missed capture. aligned=" + alignedNow +
-                                    " close=" + closeEnough +
-                                    " dot=" + dot +
-                                    " dist=" + distance +
-                                    " threshold=" + alignThreshold
-                    );
+                    System.out.println("Missed capture: aligned=" + alignedNow
+                            + " inRange=" + closeEnough
+                            + " dot=" + dot
+                            + " dist=" + distance
+                            + " threshold=" + alignThreshold);
                 }
             }
         }

@@ -37,4 +37,8 @@ public class InputHandler extends KeyAdapter {
     public boolean isShootPressed() {
         return isKeyPressed(KeyEvent.VK_SPACE);
     }
+
+    public boolean isPingPressed() {
+        return isKeyPressed(KeyEvent.VK_DOWN);
+    }
 }

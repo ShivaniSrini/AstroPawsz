@@ -1,6 +1,7 @@
 package astropaws.view.audio;
 
-import org.lwjgl.openal.*;
+import org.lwjgl.openal.AL;
+import org.lwjgl.openal.ALC;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ShortBuffer;
@@ -16,14 +17,12 @@ public class AudioEngine {
     private long device;
     private long context;
 
-    // Scale pixels → OpenAL world units (meters)
-    // 800px ≈ 8 meters
+    // Scale pixels -> OpenAL world units
+    // 100 px = 1 world unit
     private static final float WORLD_SCALE = 0.01f;
 
     private final Map<String, Integer> buffers = new HashMap<>();
     private final Map<String, Integer> sources = new HashMap<>();
-
-    // ---------- INIT ----------
 
     public void init() {
         device = alcOpenDevice((CharSequence) null);
@@ -32,20 +31,25 @@ public class AudioEngine {
         }
 
         context = alcCreateContext(device, (int[]) null);
-        alcMakeContextCurrent(context);
+        if (context == MemoryUtil.NULL) {
+            alcCloseDevice(device);
+            throw new IllegalStateException("Failed to create OpenAL context");
+        }
 
+        alcMakeContextCurrent(context);
         AL.createCapabilities(ALC.createCapabilities(device));
 
-        // Stronger distance model (better for blind-first gameplay)
+        // Better distance readability for blind-first play
         alDistanceModel(AL_INVERSE_DISTANCE_CLAMPED);
 
-        // Doppler configuration
+        // Doppler
         alDopplerFactor(1.0f);
         alSpeedOfSound(343.3f);
 
         // Listener defaults
         setListenerPosition(0f, 0f, 0f);
-        setListenerOrientation(0, 0, -1, 0, 1, 0);
+        setListenerVelocity(0f, 0f, 0f);
+        setListenerOrientation(0f, 0f, -1f, 0f, 1f, 0f);
 
         System.out.println("OpenAL initialized successfully");
     }
@@ -64,11 +68,10 @@ public class AudioEngine {
             float atX, float atY, float atZ,
             float upX, float upY, float upZ
     ) {
-        float[] orientation = new float[]{
+        alListenerfv(AL_ORIENTATION, new float[]{
                 atX, atY, atZ,
                 upX, upY, upZ
-        };
-        alListenerfv(AL_ORIENTATION, orientation);
+        });
     }
 
     // ---------- BUFFERS ----------
@@ -82,21 +85,68 @@ public class AudioEngine {
     // ---------- SOURCES ----------
 
     public void createSource(String sourceId, String bufferId, boolean looping, float gain) {
+        Integer buffer = buffers.get(bufferId);
+        if (buffer == null) {
+            throw new IllegalArgumentException("Unknown buffer ID: " + bufferId);
+        }
+
         int source = alGenSources();
 
-        alSourcei(source, AL_BUFFER, buffers.get(bufferId));
+        alSourcei(source, AL_BUFFER, buffer);
         alSourcei(source, AL_LOOPING, looping ? AL_TRUE : AL_FALSE);
         alSourcef(source, AL_GAIN, gain);
+        alSourcef(source, AL_PITCH, 1.0f);
 
-        // Distance tuning (scaled to pixel world)
-        alSourcef(source, AL_REFERENCE_DISTANCE, 1.0f);  // 1 meter (~100px)
-        alSourcef(source, AL_ROLLOFF_FACTOR, 2.5f);      // stronger falloff
-        alSourcef(source, AL_MAX_DISTANCE, 20.0f);       // 20 meters (~2000px)
+        // Reasonable defaults; override per source as needed
+        alSourcef(source, AL_REFERENCE_DISTANCE, 1.0f);
+        alSourcef(source, AL_ROLLOFF_FACTOR, 2.5f);
+        alSourcef(source, AL_MAX_DISTANCE, 20.0f);
+
+        // Omni by default
+        alSourcef(source, AL_CONE_INNER_ANGLE, 360f);
+        alSourcef(source, AL_CONE_OUTER_ANGLE, 360f);
+        alSourcef(source, AL_CONE_OUTER_GAIN, 1.0f);
+
+        // World-space by default
+        alSourcei(source, AL_SOURCE_RELATIVE, AL_FALSE);
 
         alSource3f(source, AL_POSITION, 0f, 0f, 0f);
         alSource3f(source, AL_VELOCITY, 0f, 0f, 0f);
+        alSource3f(source, AL_DIRECTION, 0f, 0f, -1f);
 
         sources.put(sourceId, source);
+    }
+
+    public void setSourceRelative(String sourceId, boolean relative) {
+        Integer source = sources.get(sourceId);
+        if (source != null) {
+            alSourcei(source, AL_SOURCE_RELATIVE, relative ? AL_TRUE : AL_FALSE);
+        }
+    }
+
+    public void setSourceDistanceParams(String sourceId, float referenceDistance, float rolloff, float maxDistance) {
+        Integer source = sources.get(sourceId);
+        if (source != null) {
+            alSourcef(source, AL_REFERENCE_DISTANCE, referenceDistance);
+            alSourcef(source, AL_ROLLOFF_FACTOR, rolloff);
+            alSourcef(source, AL_MAX_DISTANCE, maxDistance);
+        }
+    }
+
+    public void setSourceCone(String sourceId, float innerAngleDeg, float outerAngleDeg, float outerGain) {
+        Integer source = sources.get(sourceId);
+        if (source != null) {
+            alSourcef(source, AL_CONE_INNER_ANGLE, innerAngleDeg);
+            alSourcef(source, AL_CONE_OUTER_ANGLE, outerAngleDeg);
+            alSourcef(source, AL_CONE_OUTER_GAIN, outerGain);
+        }
+    }
+
+    public void setSourceDirection(String sourceId, float x, float y, float z) {
+        Integer source = sources.get(sourceId);
+        if (source != null) {
+            alSource3f(source, AL_DIRECTION, x, y, z);
+        }
     }
 
     public void play(String sourceId) {
@@ -176,8 +226,6 @@ public class AudioEngine {
         }
     }
 
-    // ---------- CLEANUP ----------
-
     public void cleanup() {
         for (int source : sources.values()) {
             alDeleteSources(source);
@@ -186,7 +234,11 @@ public class AudioEngine {
             alDeleteBuffers(buffer);
         }
 
-        alcDestroyContext(context);
-        alcCloseDevice(device);
+        if (context != MemoryUtil.NULL) {
+            alcDestroyContext(context);
+        }
+        if (device != MemoryUtil.NULL) {
+            alcCloseDevice(device);
+        }
     }
 }
