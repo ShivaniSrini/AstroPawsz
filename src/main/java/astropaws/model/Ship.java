@@ -84,10 +84,10 @@ public class Ship {
         position.add(velocity);
 
         // Wrap around screen edges
-        if (position.x < 0) position.x = screenWidth;
-        if (position.x > screenWidth) position.x = 0;
-        if (position.y < 0) position.y = screenHeight;
-        if (position.y > screenHeight) position.y = 0;
+        if (position.x < 0) position.x = 0;
+        if (position.x > screenWidth) position.x = screenWidth;
+        if (position.y < 0) position.y = 0;
+        if (position.y > screenHeight) position.y = screenHeight;
     }
 
     public void render(Graphics2D g) {
