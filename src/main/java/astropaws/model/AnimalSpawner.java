@@ -8,7 +8,7 @@ public class AnimalSpawner {
 
     private Cat currentCat;
     private AudioBeacon beacon;
-
+     private boolean tutorialMode = false;
     private long spawnTime;
     private boolean active = false;
 
@@ -27,7 +27,7 @@ public class AnimalSpawner {
 
         if (!active) {
             spawnCat(now);
-        } else if (now - spawnTime >= ACTIVE_DURATION_MS) {
+        } else if (!tutorialMode && now - spawnTime >= ACTIVE_DURATION_MS) {
             despawnCat();
         }
     }
@@ -56,6 +56,7 @@ public class AnimalSpawner {
     public AudioBeacon getBeacon() {
         return beacon;
     }
+
     public void despawnNow() {
         currentCat = null;
         beacon = null;
@@ -64,5 +65,13 @@ public class AnimalSpawner {
 
     public boolean isActive() {
         return active;
+    }
+
+    public void setTutorialMode(boolean tutorialMode) {
+        this.tutorialMode = tutorialMode;
+    }
+
+    public boolean isTutorialMode() {
+        return tutorialMode;
     }
 }

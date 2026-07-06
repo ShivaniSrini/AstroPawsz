@@ -41,4 +41,8 @@ public class InputHandler extends KeyAdapter {
     public boolean isPingPressed() {
         return isKeyPressed(KeyEvent.VK_DOWN);
     }
+
+    public boolean isDirectionPressed() {
+        return isKeyPressed(KeyEvent.VK_NUMPAD0);
+    }
 }
